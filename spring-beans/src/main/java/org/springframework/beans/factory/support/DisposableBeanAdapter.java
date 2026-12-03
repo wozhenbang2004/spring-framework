@@ -82,8 +82,6 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 
 	private final String @Nullable [] aotDestroyMethodNames;
 
-	private transient Method @Nullable [] aotDestroyMethods;
-
 	private boolean invokeAutoCloseable;
 
 	private String @Nullable [] destroyMethodNames;
@@ -116,13 +114,10 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 		this.invokeAotClose = (bean instanceof AutoCloseable && !annotatedNames.isEmpty() &&
 				CLOSE_METHOD_NAME.equals(annotatedNames.get(0)) &&
 				!beanDefinition.hasAnyExternallyManagedDestroyMethod(CLOSE_METHOD_NAME));
-		this.aotDestroyMethodNames = (annotatedNames.isEmpty() || this.invokeAotClose ? null :
-				annotatedNames.stream().filter(name -> !beanDefinition.isExternallyManagedDestroyMethod(name))
+		this.aotDestroyMethodNames = (annotatedNames.isEmpty() ? null :
+				annotatedNames.stream().skip(this.invokeAotClose ? 1 : 0)
+						.filter(name -> !beanDefinition.isExternallyManagedDestroyMethod(name))
 						.toArray(String[]::new));
-		if (this.aotDestroyMethodNames != null) {
-			this.aotDestroyMethods = determineDestroyMethods(this.aotDestroyMethodNames, beanDefinition);
-		}
-
 		String[] destroyMethodNames = (annotatedNames.isEmpty() ?
 				inferDestroyMethodsIfNecessary(bean.getClass(), beanDefinition) :
 				RootBeanDefinition.mergeAotMethodNames(annotatedNames, beanDefinition.getDestroyMethodNames()));
@@ -192,32 +187,12 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 			}
 		}
 
-		if (this.invokeAotClose) {
-			invokeClose();
-		}
-		else {
-			invokeDestroyMethods(this.aotDestroyMethods, this.aotDestroyMethodNames);
+		if (!this.invokeAotClose || invokeClose()) {
+			invokeAotDestroyMethods();
 		}
 
 		if (this.invokeDisposableBean) {
-			if (logger.isTraceEnabled()) {
-				logger.trace("Invoking destroy() on bean with name '" + this.beanName + "'");
-			}
-			try {
-				((DisposableBean) this.bean).destroy();
-			}
-			catch (Throwable ex) {
-				if (logger.isWarnEnabled()) {
-					String msg = "Invocation of destroy method failed on bean with name '" + this.beanName + "'";
-					if (logger.isDebugEnabled()) {
-						// Log at warn level like below but add the exception stacktrace only with debug level
-						logger.warn(msg, ex);
-					}
-					else {
-						logger.warn(msg + ": " + ex);
-					}
-				}
-			}
+			invokeDisposableBean();
 		}
 
 		if (this.invokeAutoCloseable) {
@@ -226,12 +201,47 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 		invokeDestroyMethods(this.destroyMethods, this.destroyMethodNames);
 	}
 
-	private void invokeClose() {
+	private void invokeAotDestroyMethods() {
+		if (this.aotDestroyMethodNames != null) {
+			for (String methodName : this.aotDestroyMethodNames) {
+				if (DESTROY_METHOD_NAME.equals(methodName) && this.bean instanceof DisposableBean) {
+					invokeDisposableBean();
+				}
+				else {
+					invokeCustomDestroyMethodIfPresent(methodName);
+				}
+			}
+		}
+	}
+
+	private void invokeDisposableBean() {
+		if (logger.isTraceEnabled()) {
+			logger.trace("Invoking destroy() on bean with name '" + this.beanName + "'");
+		}
+		try {
+			((DisposableBean) this.bean).destroy();
+		}
+		catch (Throwable ex) {
+			if (logger.isWarnEnabled()) {
+				String msg = "Invocation of destroy method failed on bean with name '" + this.beanName + "'";
+				if (logger.isDebugEnabled()) {
+					// Log at warn level like below but add the exception stacktrace only with debug level
+					logger.warn(msg, ex);
+				}
+				else {
+					logger.warn(msg + ": " + ex);
+				}
+			}
+		}
+	}
+
+	private boolean invokeClose() {
 		if (logger.isTraceEnabled()) {
 			logger.trace("Invoking close() on bean with name '" + this.beanName + "'");
 		}
 		try {
 			((AutoCloseable) this.bean).close();
+			return true;
 		}
 		catch (Throwable ex) {
 			if (logger.isWarnEnabled()) {
@@ -244,6 +254,7 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 					logger.warn(msg + ": " + ex);
 				}
 			}
+			return false;
 		}
 	}
 
@@ -280,13 +291,16 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 			}
 		}
 		else if (methodNames != null) {
-			for (String destroyMethodName : methodNames) {
-				Method destroyMethod = determineDestroyMethod(destroyMethodName);
-				if (destroyMethod != null) {
-					destroyMethod = ClassUtils.getPubliclyAccessibleMethodIfPossible(destroyMethod, this.bean.getClass());
-					invokeCustomDestroyMethod(destroyMethod);
-				}
+			for (String methodName : methodNames) {
+				invokeCustomDestroyMethodIfPresent(methodName);
 			}
+		}
+	}
+
+	private void invokeCustomDestroyMethodIfPresent(String methodName) {
+		Method method = determineDestroyMethod(methodName);
+		if (method != null) {
+			invokeCustomDestroyMethod(ClassUtils.getPubliclyAccessibleMethodIfPossible(method, this.bean.getClass()));
 		}
 	}
 

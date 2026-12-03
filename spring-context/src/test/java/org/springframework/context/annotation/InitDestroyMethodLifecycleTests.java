@@ -265,16 +265,20 @@ class InitDestroyMethodLifecycleTests {
 		AnnotationConfigUtils.registerAnnotationConfigProcessors(applicationContext.getDefaultListableBeanFactory());
 		applicationContext.registerBean(AnnotatedDestroyFirstBean.class);
 		applicationContext.registerBean(AnnotatedDestroyLastBean.class);
+		applicationContext.registerBean(AnnotatedCloseBeforeDestroyBean.class);
 
 		testCompiledResult(applicationContext, (initializer, compiled) -> {
 			AnnotatedDestroyFirstBean first;
 			AnnotatedDestroyLastBean last;
+			AnnotatedCloseBeforeDestroyBean closeBeforeDestroy;
 			try (GenericApplicationContext aotContext = createApplicationContext(initializer)) {
 				first = aotContext.getBean(AnnotatedDestroyFirstBean.class);
 				last = aotContext.getBean(AnnotatedDestroyLastBean.class);
+				closeBeforeDestroy = aotContext.getBean(AnnotatedCloseBeforeDestroyBean.class);
 			}
 			assertThat(first.calls).containsExactly("destroy", "preDestroy");
 			assertThat(last.calls).containsExactly("preDestroy", "destroy");
+			assertThat(closeBeforeDestroy.calls).containsExactly("close", "destroy");
 		});
 	}
 
@@ -650,6 +654,17 @@ class InitDestroyMethodLifecycleTests {
 		@PreDestroy
 		void preDestroy() {
 			this.calls.add("preDestroy");
+		}
+	}
+
+
+
+	static class AnnotatedCloseBeforeDestroyBean extends DestroyBase implements AutoCloseable {
+
+		@Override
+		@PreDestroy
+		public void close() {
+			this.calls.add("close");
 		}
 	}
 
