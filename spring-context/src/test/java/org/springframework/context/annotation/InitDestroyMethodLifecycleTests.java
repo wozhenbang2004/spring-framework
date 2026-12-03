@@ -16,7 +16,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.aot.test.generate.TestGenerationContext;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.InitializingBean;
+import org.springframework.beans.factory.config.DestructionAwareBeanPostProcessor;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.beans.factory.support.MergedBeanDefinitionPostProcessor;
 import org.springframework.beans.factory.support.RootBeanDefinition;
 import org.springframework.context.ApplicationContextInitializer;
 import org.springframework.context.annotation.lifecyclemethods.InitDestroyBean;
@@ -273,6 +275,25 @@ class InitDestroyMethodLifecycleTests {
 			}
 			assertThat(first.calls).containsExactly("destroy", "preDestroy");
 			assertThat(last.calls).containsExactly("preDestroy", "destroy");
+		});
+	}
+
+	@Test
+	@CompileWithForkedClassLoader
+	void runtimePostProcessorDoesNotDuplicateGeneratedDestroyCallback() {
+		GenericApplicationContext applicationContext = new GenericApplicationContext();
+		AnnotationConfigUtils.registerAnnotationConfigProcessors(applicationContext.getDefaultListableBeanFactory());
+		applicationContext.registerBean(PreDestroyBase.class);
+
+		testCompiledResult(applicationContext, (initializer, compiled) -> {
+			PreDestroyBase bean;
+			try (GenericApplicationContext aotContext = new GenericApplicationContext()) {
+				initializer.initialize(aotContext);
+				aotContext.getBeanFactory().addBeanPostProcessor(new RuntimeDestroyPostProcessor());
+				aotContext.refresh();
+				bean = aotContext.getBean(PreDestroyBase.class);
+			}
+			assertThat(bean.calls).containsExactly("preDestroy");
 		});
 	}
 
@@ -577,6 +598,29 @@ class InitDestroyMethodLifecycleTests {
 			this.calls.add("preDestroy");
 		}
 	}
+
+
+	static class RuntimeDestroyPostProcessor
+			implements MergedBeanDefinitionPostProcessor, DestructionAwareBeanPostProcessor {
+
+		@Override
+		public void postProcessMergedBeanDefinition(RootBeanDefinition definition, Class<?> type, String name) {
+			if (PreDestroyBase.class.isAssignableFrom(type)) {
+				definition.registerExternallyManagedDestroyMethod("preDestroy");
+			}
+		}
+
+		@Override
+		public boolean requiresDestruction(Object bean) {
+			return bean instanceof PreDestroyBase;
+		}
+
+		@Override
+		public void postProcessBeforeDestruction(Object bean, String name) {
+			((PreDestroyBase) bean).preDestroy();
+		}
+	}
+
 
 
 	static class AnnotatedDestroyFirstBean extends PreDestroyBase implements DisposableBean {

@@ -1,0 +1,1040 @@
+diff --git a/spring-beans/src/main/java/org/springframework/beans/factory/annotation/InitDestroyAnnotationBeanPostProcessor.java b/spring-beans/src/main/java/org/springframework/beans/factory/annotation/InitDestroyAnnotationBeanPostProcessor.java
+index 4b7dd8be5ab1754f665d1a5c1f885db354f4b80b..633c26dd5ac98df48c5312dbaee81d982d80153c 100644
+--- a/spring-beans/src/main/java/org/springframework/beans/factory/annotation/InitDestroyAnnotationBeanPostProcessor.java
++++ b/spring-beans/src/main/java/org/springframework/beans/factory/annotation/InitDestroyAnnotationBeanPostProcessor.java
+@@ -176,12 +176,12 @@ public class InitDestroyAnnotationBeanPostProcessor implements DestructionAwareB
+ 		beanDefinition.resolveDestroyMethodIfNecessary();
+ 		LifecycleMetadata metadata = findLifecycleMetadata(beanDefinition, registeredBean.getBeanClass());
+ 		if (!CollectionUtils.isEmpty(metadata.initMethods)) {
+-			String[] initMethodNames = safeMerge(beanDefinition.getInitMethodNames(), metadata.initMethods);
+-			beanDefinition.setInitMethodNames(initMethodNames);
++			beanDefinition.setAotInitMethodNames(mergeMethodNames(beanDefinition.getAotInitMethodNames(),
++					metadata.initMethods));
+ 		}
+ 		if (!CollectionUtils.isEmpty(metadata.destroyMethods)) {
+-			String[] destroyMethodNames = safeMerge(beanDefinition.getDestroyMethodNames(), metadata.destroyMethods);
+-			beanDefinition.setDestroyMethodNames(destroyMethodNames);
++			beanDefinition.setAotDestroyMethodNames(mergeMethodNames(beanDefinition.getAotDestroyMethodNames(),
++					metadata.destroyMethods));
+ 		}
+ 		return null;
+ 	}
+@@ -192,11 +192,9 @@ public class InitDestroyAnnotationBeanPostProcessor implements DestructionAwareB
+ 		return metadata;
+ 	}
+ 
+-	private static String[] safeMerge(String @Nullable [] existingNames, Collection<LifecycleMethod> detectedMethods) {
+-		Stream<String> detectedNames = detectedMethods.stream().map(LifecycleMethod::getIdentifier);
+-		Stream<String> mergedNames = (existingNames != null ?
+-				Stream.concat(detectedNames, Stream.of(existingNames)) : detectedNames);
+-		return mergedNames.distinct().toArray(String[]::new);
++	private static String[] mergeMethodNames(List<String> existingNames, Collection<LifecycleMethod> detectedMethods) {
++		return Stream.concat(detectedMethods.stream().map(LifecycleMethod::getIdentifier), existingNames.stream())
++				.toArray(String[]::new);
+ 	}
+ 
+ 	@Override
+diff --git a/spring-beans/src/main/java/org/springframework/beans/factory/aot/BeanDefinitionPropertiesCodeGenerator.java b/spring-beans/src/main/java/org/springframework/beans/factory/aot/BeanDefinitionPropertiesCodeGenerator.java
+index d019e7eb545379fc59c0d12be16c2280e1ba6a9a..ccf877ab337f854064457cd65521fa335ddfb999 100644
+--- a/spring-beans/src/main/java/org/springframework/beans/factory/aot/BeanDefinitionPropertiesCodeGenerator.java
++++ b/spring-beans/src/main/java/org/springframework/beans/factory/aot/BeanDefinitionPropertiesCodeGenerator.java
+@@ -124,10 +124,16 @@ class BeanDefinitionPropertiesCodeGenerator {
+ 				"$L.setSynthetic($L)");
+ 		addStatementForValue(code, beanDefinition, BeanDefinition::getRole,
+ 				this::hasRole, "$L.setRole($L)", this::toRole);
++		// For Publisher-based destroy methods
++		this.hints.reflection().registerType(TypeReference.of("org.reactivestreams.Publisher"));
+ 		addInitDestroyMethods(code, beanDefinition, beanDefinition.getInitMethodNames(),
+ 				"$L.setInitMethodNames($L)");
+ 		addInitDestroyMethods(code, beanDefinition, beanDefinition.getDestroyMethodNames(),
+ 				"$L.setDestroyMethodNames($L)");
++		addInitDestroyMethods(code, beanDefinition, beanDefinition.getAotInitMethodNames().toArray(String[]::new),
++				"$L.setAotInitMethodNames($L)");
++		addInitDestroyMethods(code, beanDefinition, beanDefinition.getAotDestroyMethodNames().toArray(String[]::new),
++				"$L.setAotDestroyMethodNames($L)");
+ 		if (beanDefinition.getFactoryBeanName() != null) {
+ 			addStatementForValue(code, beanDefinition, BeanDefinition::getFactoryBeanName,
+ 					"$L.setFactoryBeanName(\"$L\")");
+@@ -143,8 +149,6 @@ class BeanDefinitionPropertiesCodeGenerator {
+ 	private void addInitDestroyMethods(Builder code, AbstractBeanDefinition beanDefinition,
+ 			String @Nullable [] methodNames, String format) {
+ 
+-		// For Publisher-based destroy methods
+-		this.hints.reflection().registerType(TypeReference.of("org.reactivestreams.Publisher"));
+ 		if (!ObjectUtils.isEmpty(methodNames)) {
+ 			Class<?> beanType = ClassUtils.getUserClass(beanDefinition.getResolvableType().toClass());
+ 			Arrays.stream(methodNames).forEach(methodName -> addInitDestroyHint(beanType, methodName));
+diff --git a/spring-beans/src/main/java/org/springframework/beans/factory/support/AbstractAutowireCapableBeanFactory.java b/spring-beans/src/main/java/org/springframework/beans/factory/support/AbstractAutowireCapableBeanFactory.java
+index 940a8d697c184f23b2484c672001e99c80f249e0..a0d158ba9d5e22e5d534d82080e69f8ea2904b18 100644
+--- a/spring-beans/src/main/java/org/springframework/beans/factory/support/AbstractAutowireCapableBeanFactory.java
++++ b/spring-beans/src/main/java/org/springframework/beans/factory/support/AbstractAutowireCapableBeanFactory.java
+@@ -1857,27 +1857,54 @@ public abstract class AbstractAutowireCapableBeanFactory extends AbstractBeanFac
+ 			throws Throwable {
+ 
+ 		boolean isInitializingBean = (bean instanceof InitializingBean);
+-		if (isInitializingBean && (mbd == null || !mbd.hasAnyExternallyManagedInitMethod("afterPropertiesSet"))) {
+-			if (logger.isTraceEnabled()) {
+-				logger.trace("Invoking afterPropertiesSet() on bean with name '" + beanName + "'");
++		boolean invokeInitializingBean = (isInitializingBean &&
++				(mbd == null || !mbd.hasAnyExternallyManagedInitMethod("afterPropertiesSet")));
++		if (mbd != null && bean.getClass() != NullBean.class) {
++			for (String initMethodName : mbd.getAotInitMethodNames()) {
++				if (invokeInitializingBean && "afterPropertiesSet".equals(initMethodName)) {
++					invokeAfterPropertiesSet(beanName, (InitializingBean) bean);
++					invokeInitializingBean = false;
++				}
++				else {
++					invokeCustomInitMethodIfNecessary(beanName, bean, mbd, initMethodName, isInitializingBean);
++				}
+ 			}
+-			((InitializingBean) bean).afterPropertiesSet();
++		}
++		if (invokeInitializingBean) {
++			invokeAfterPropertiesSet(beanName, (InitializingBean) bean);
+ 		}
+ 
+ 		if (mbd != null && bean.getClass() != NullBean.class) {
++			List<String> annotatedNames = mbd.getAotInitMethodNames();
+ 			String[] initMethodNames = mbd.getInitMethodNames();
++			if (!annotatedNames.isEmpty()) {
++				initMethodNames = RootBeanDefinition.mergeAotMethodNames(annotatedNames, initMethodNames);
++			}
+ 			if (initMethodNames != null) {
+-				for (String initMethodName : initMethodNames) {
+-					if (StringUtils.hasLength(initMethodName) &&
+-							!(isInitializingBean && "afterPropertiesSet".equals(initMethodName)) &&
+-							!mbd.hasAnyExternallyManagedInitMethod(initMethodName)) {
+-						invokeCustomInitMethod(beanName, bean, mbd, initMethodName);
+-					}
++				for (int index = annotatedNames.size(); index < initMethodNames.length; index++) {
++					invokeCustomInitMethodIfNecessary(beanName, bean, mbd, initMethodNames[index], isInitializingBean);
+ 				}
+ 			}
+ 		}
+ 	}
+ 
++	private void invokeAfterPropertiesSet(String beanName, InitializingBean bean) throws Exception {
++		if (logger.isTraceEnabled()) {
++			logger.trace("Invoking afterPropertiesSet() on bean with name '" + beanName + "'");
++		}
++		bean.afterPropertiesSet();
++	}
++
++	private void invokeCustomInitMethodIfNecessary(String beanName, Object bean, RootBeanDefinition mbd,
++			String initMethodName, boolean isInitializingBean) throws Throwable {
++
++		if (StringUtils.hasLength(initMethodName) &&
++				!(isInitializingBean && "afterPropertiesSet".equals(initMethodName)) &&
++				!mbd.hasAnyExternallyManagedInitMethod(initMethodName)) {
++			invokeCustomInitMethod(beanName, bean, mbd, initMethodName);
++		}
++	}
++
+ 	/**
+ 	 * Invoke the specified custom init method on the given bean.
+ 	 * <p>Called by {@link #invokeInitMethods(String, Object, RootBeanDefinition)}.
+diff --git a/spring-beans/src/main/java/org/springframework/beans/factory/support/DisposableBeanAdapter.java b/spring-beans/src/main/java/org/springframework/beans/factory/support/DisposableBeanAdapter.java
+index 4f7319e0f16c4ebf18e4f2e798c3298de1a7034e..abe50748bc90102422987e466363c8b507229f7e 100644
+--- a/spring-beans/src/main/java/org/springframework/beans/factory/support/DisposableBeanAdapter.java
++++ b/spring-beans/src/main/java/org/springframework/beans/factory/support/DisposableBeanAdapter.java
+@@ -9,6 +9,7 @@ import java.io.Serializable;
+ import java.lang.reflect.InvocationTargetException;
+ import java.lang.reflect.Method;
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.List;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.ExecutionException;
+@@ -77,6 +78,10 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 
+ 	private final boolean invokeDisposableBean;
+ 
++	private final String @Nullable [] aotDestroyMethodNames;
++
++	private transient Method @Nullable [] aotDestroyMethods;
++
+ 	private boolean invokeAutoCloseable;
+ 
+ 	private String @Nullable [] destroyMethodNames;
+@@ -101,44 +106,29 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 		this.bean = bean;
+ 		this.beanName = beanName;
+ 		this.nonPublicAccessAllowed = beanDefinition.isNonPublicAccessAllowed();
+-		this.invokeDisposableBean = (bean instanceof DisposableBean &&
++		boolean disposableBean = (bean instanceof DisposableBean &&
+ 				!beanDefinition.hasAnyExternallyManagedDestroyMethod(DESTROY_METHOD_NAME));
+ 
+-		String[] destroyMethodNames = inferDestroyMethodsIfNecessary(bean.getClass(), beanDefinition);
++		List<String> annotatedNames = beanDefinition.getAotDestroyMethodNames();
++		this.invokeDisposableBean = disposableBean && !annotatedNames.contains(DESTROY_METHOD_NAME);
++		this.aotDestroyMethodNames = (annotatedNames.isEmpty() ? null : annotatedNames.toArray(String[]::new));
++		if (this.aotDestroyMethodNames != null) {
++			this.aotDestroyMethods = determineDestroyMethods(this.aotDestroyMethodNames, beanDefinition);
++		}
++
++		String[] destroyMethodNames = (annotatedNames.isEmpty() ?
++				inferDestroyMethodsIfNecessary(bean.getClass(), beanDefinition) :
++				RootBeanDefinition.mergeAotMethodNames(annotatedNames, beanDefinition.getDestroyMethodNames()));
+ 		if (!ObjectUtils.isEmpty(destroyMethodNames) &&
+-				!(this.invokeDisposableBean && DESTROY_METHOD_NAME.equals(destroyMethodNames[0])) &&
++				!(disposableBean && DESTROY_METHOD_NAME.equals(destroyMethodNames[0])) &&
+ 				!beanDefinition.hasAnyExternallyManagedDestroyMethod(destroyMethodNames[0])) {
+ 
+-			this.invokeAutoCloseable =
+-					(bean instanceof AutoCloseable && CLOSE_METHOD_NAME.equals(destroyMethodNames[0]));
+-			if (!this.invokeAutoCloseable) {
+-				this.destroyMethodNames = destroyMethodNames;
+-				List<Method> destroyMethods = new ArrayList<>(destroyMethodNames.length);
+-				for (String destroyMethodName : destroyMethodNames) {
+-					Method destroyMethod = determineDestroyMethod(destroyMethodName);
+-					if (destroyMethod == null) {
+-						if (beanDefinition.isEnforceDestroyMethod()) {
+-							throw new BeanDefinitionValidationException("Could not find a destroy method named '" +
+-									destroyMethodName + "' on bean with name '" + beanName + "'");
+-						}
+-					}
+-					else {
+-						if (destroyMethod.getParameterCount() > 0) {
+-							Class<?>[] paramTypes = destroyMethod.getParameterTypes();
+-							if (paramTypes.length > 1) {
+-								throw new BeanDefinitionValidationException("Method '" + destroyMethodName + "' of bean '" +
+-										beanName + "' has more than one parameter - not supported as destroy method");
+-							}
+-							else if (paramTypes.length == 1 && boolean.class != paramTypes[0]) {
+-								throw new BeanDefinitionValidationException("Method '" + destroyMethodName + "' of bean '" +
+-										beanName + "' has a non-boolean parameter - not supported as destroy method");
+-							}
+-						}
+-						destroyMethod = ClassUtils.getPubliclyAccessibleMethodIfPossible(destroyMethod, bean.getClass());
+-						destroyMethods.add(destroyMethod);
+-					}
+-				}
+-				this.destroyMethods = destroyMethods.toArray(Method[]::new);
++			boolean close = (bean instanceof AutoCloseable && CLOSE_METHOD_NAME.equals(destroyMethodNames[0]));
++			this.invokeAutoCloseable = (close && annotatedNames.isEmpty());
++			if (!close && destroyMethodNames.length > annotatedNames.size()) {
++				this.destroyMethodNames = Arrays.copyOfRange(destroyMethodNames,
++						annotatedNames.size(), destroyMethodNames.length);
++				this.destroyMethods = determineDestroyMethods(this.destroyMethodNames, beanDefinition);
+ 			}
+ 		}
+ 
+@@ -157,6 +147,7 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 		this.beanName = bean.getClass().getName();
+ 		this.nonPublicAccessAllowed = true;
+ 		this.invokeDisposableBean = (this.bean instanceof DisposableBean);
++		this.aotDestroyMethodNames = null;
+ 		this.beanPostProcessors = filterPostProcessors(postProcessors, bean);
+ 	}
+ 
+@@ -164,7 +155,8 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 	 * Create a new DisposableBeanAdapter for the given bean.
+ 	 */
+ 	private DisposableBeanAdapter(Object bean, String beanName, boolean nonPublicAccessAllowed,
+-			boolean invokeDisposableBean, boolean invokeAutoCloseable, String @Nullable [] destroyMethodNames,
++			boolean invokeDisposableBean, boolean invokeAutoCloseable,
++			String @Nullable [] aotDestroyMethodNames, String @Nullable [] destroyMethodNames,
+ 			@Nullable List<DestructionAwareBeanPostProcessor> postProcessors) {
+ 
+ 		this.bean = bean;
+@@ -172,6 +164,7 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 		this.nonPublicAccessAllowed = nonPublicAccessAllowed;
+ 		this.invokeDisposableBean = invokeDisposableBean;
+ 		this.invokeAutoCloseable = invokeAutoCloseable;
++		this.aotDestroyMethodNames = aotDestroyMethodNames;
+ 		this.destroyMethodNames = destroyMethodNames;
+ 		this.beanPostProcessors = postProcessors;
+ 	}
+@@ -190,6 +183,8 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 			}
+ 		}
+ 
++		invokeDestroyMethods(this.aotDestroyMethods, this.aotDestroyMethodNames);
++
+ 		if (this.invokeDisposableBean) {
+ 			if (logger.isTraceEnabled()) {
+ 				logger.trace("Invoking destroy() on bean with name '" + this.beanName + "'");
+@@ -212,32 +207,66 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 		}
+ 
+ 		if (this.invokeAutoCloseable) {
+-			if (logger.isTraceEnabled()) {
+-				logger.trace("Invoking close() on bean with name '" + this.beanName + "'");
++			invokeClose();
++		}
++		invokeDestroyMethods(this.destroyMethods, this.destroyMethodNames);
++	}
++
++	private void invokeClose() {
++		if (logger.isTraceEnabled()) {
++			logger.trace("Invoking close() on bean with name '" + this.beanName + "'");
++		}
++		try {
++			((AutoCloseable) this.bean).close();
++		}
++		catch (Throwable ex) {
++			if (logger.isWarnEnabled()) {
++				String msg = "Invocation of close method failed on bean with name '" + this.beanName + "'";
++				if (logger.isDebugEnabled()) {
++					// Log the exception stacktrace only with debug level
++					logger.warn(msg, ex);
++				}
++				else {
++					logger.warn(msg + ": " + ex);
++				}
+ 			}
+-			try {
+-				((AutoCloseable) this.bean).close();
++		}
++	}
++
++	private Method[] determineDestroyMethods(String[] methodNames, RootBeanDefinition beanDefinition) {
++		List<Method> methods = new ArrayList<>(methodNames.length);
++		for (String methodName : methodNames) {
++			Method method = determineDestroyMethod(methodName);
++			if (method == null) {
++				if (beanDefinition.isEnforceDestroyMethod()) {
++					throw new BeanDefinitionValidationException("Could not find a destroy method named '" +
++							methodName + "' on bean with name '" + this.beanName + "'");
++				}
+ 			}
+-			catch (Throwable ex) {
+-				if (logger.isWarnEnabled()) {
+-					String msg = "Invocation of close method failed on bean with name '" + this.beanName + "'";
+-					if (logger.isDebugEnabled()) {
+-						// Log at warn level like below but add the exception stacktrace only with debug level
+-						logger.warn(msg, ex);
+-					}
+-					else {
+-						logger.warn(msg + ": " + ex);
+-					}
++			else {
++				Class<?>[] parameterTypes = method.getParameterTypes();
++				if (parameterTypes.length > 1) {
++					throw new BeanDefinitionValidationException("Method '" + methodName + "' of bean '" +
++							this.beanName + "' has more than one parameter - not supported as destroy method");
++				}
++				if (parameterTypes.length == 1 && boolean.class != parameterTypes[0]) {
++					throw new BeanDefinitionValidationException("Method '" + methodName + "' of bean '" +
++							this.beanName + "' has a non-boolean parameter - not supported as destroy method");
+ 				}
++				methods.add(ClassUtils.getPubliclyAccessibleMethodIfPossible(method, this.bean.getClass()));
+ 			}
+ 		}
+-		else if (this.destroyMethods != null) {
+-			for (Method destroyMethod : this.destroyMethods) {
++		return methods.toArray(Method[]::new);
++	}
++
++	private void invokeDestroyMethods(Method @Nullable [] methods, String @Nullable [] methodNames) {
++		if (methods != null) {
++			for (Method destroyMethod : methods) {
+ 				invokeCustomDestroyMethod(destroyMethod);
+ 			}
+ 		}
+-		else if (this.destroyMethodNames != null) {
+-			for (String destroyMethodName : this.destroyMethodNames) {
++		else if (methodNames != null) {
++			for (String destroyMethodName : methodNames) {
+ 				Method destroyMethod = determineDestroyMethod(destroyMethodName);
+ 				if (destroyMethod != null) {
+ 					destroyMethod = ClassUtils.getPubliclyAccessibleMethodIfPossible(destroyMethod, this.bean.getClass());
+@@ -365,7 +394,8 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 		}
+ 		return new DisposableBeanAdapter(
+ 				this.bean, this.beanName, this.nonPublicAccessAllowed, this.invokeDisposableBean,
+-				this.invokeAutoCloseable, this.destroyMethodNames, serializablePostProcessors);
++				this.invokeAutoCloseable, this.aotDestroyMethodNames, this.destroyMethodNames,
++				serializablePostProcessors);
+ 	}
+ 
+ 
+@@ -376,6 +406,7 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 	 */
+ 	public static boolean hasDestroyMethod(Object bean, RootBeanDefinition beanDefinition) {
+ 		return (bean instanceof DisposableBean ||
++				!beanDefinition.getAotDestroyMethodNames().isEmpty() ||
+ 				inferDestroyMethodsIfNecessary(bean.getClass(), beanDefinition) != null);
+ 	}
+ 
+@@ -398,10 +429,22 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
+ 		if (destroyMethodNames != null && destroyMethodNames.length > 1) {
+ 			return destroyMethodNames;
+ 		}
++		return inferDestroyMethodIfNecessary(target, beanDefinition, null);
++	}
++
++	static String @Nullable [] inferAotDestroyMethodsIfNecessary(Class<?> target, RootBeanDefinition beanDefinition,
++			String[] destroyMethodNames) {
++
++		return (destroyMethodNames.length > 1 ? destroyMethodNames :
++				inferDestroyMethodIfNecessary(target, beanDefinition, destroyMethodNames[0]));
++	}
++
++	private static String @Nullable [] inferDestroyMethodIfNecessary(Class<?> target, RootBeanDefinition beanDefinition,
++			@Nullable String annotatedMethodName) {
+ 
+ 		String destroyMethodName = beanDefinition.resolvedDestroyMethodName;
+ 		if (destroyMethodName == null) {
+-			destroyMethodName = beanDefinition.getDestroyMethodName();
++			destroyMethodName = (annotatedMethodName != null ? annotatedMethodName : beanDefinition.getDestroyMethodName());
+ 			boolean autoCloseable = AutoCloseable.class.isAssignableFrom(target);
+ 			boolean executorService = ExecutorService.class.isAssignableFrom(target);
+ 			if (AbstractBeanDefinition.INFER_METHOD.equals(destroyMethodName) ||
+diff --git a/spring-beans/src/main/java/org/springframework/beans/factory/support/RootBeanDefinition.java b/spring-beans/src/main/java/org/springframework/beans/factory/support/RootBeanDefinition.java
+index 0a164dba9af644c9b4bcf575e126ec5b34ab5b8b..c450c9a5d08e4279b47a0b21cc52191e9d6bb99e 100644
+--- a/spring-beans/src/main/java/org/springframework/beans/factory/support/RootBeanDefinition.java
++++ b/spring-beans/src/main/java/org/springframework/beans/factory/support/RootBeanDefinition.java
+@@ -10,10 +10,13 @@ import java.lang.reflect.Constructor;
+ import java.lang.reflect.Executable;
+ import java.lang.reflect.Member;
+ import java.lang.reflect.Method;
++import java.util.Arrays;
+ import java.util.Collections;
+ import java.util.LinkedHashSet;
++import java.util.List;
+ import java.util.Set;
+ import java.util.function.Supplier;
++import java.util.stream.Stream;
+ 
+ import org.jspecify.annotations.Nullable;
+ 
+@@ -110,6 +113,10 @@ public class RootBeanDefinition extends AbstractBeanDefinition {
+ 
+ 	private @Nullable Set<String> externallyManagedDestroyMethods;
+ 
++	private List<String> aotInitMethodNames = List.of();
++
++	private List<String> aotDestroyMethodNames = List.of();
++
+ 
+ 	/**
+ 	 * Create a new RootBeanDefinition, to be configured through its bean
+@@ -239,6 +246,8 @@ public class RootBeanDefinition extends AbstractBeanDefinition {
+ 		this.isFactoryMethodUnique = original.isFactoryMethodUnique;
+ 		this.targetType = original.targetType;
+ 		this.factoryMethodToIntrospect = original.factoryMethodToIntrospect;
++		this.aotInitMethodNames = original.aotInitMethodNames;
++		this.aotDestroyMethodNames = original.aotDestroyMethodNames;
+ 	}
+ 
+ 	/**
+@@ -542,13 +551,47 @@ public class RootBeanDefinition extends AbstractBeanDefinition {
+ 		}
+ 	}
+ 
++	/**
++	 * Set the annotated initializer methods discovered during AOT processing.
++	 * <p>Eligible methods are invoked before any remaining initializer callbacks.
++	 * @param methodNames the method names in invocation order
++	 * @since 7.1
++	 */
++	public void setAotInitMethodNames(String... methodNames) {
++		this.aotInitMethodNames = List.copyOf(new LinkedHashSet<>(List.of(methodNames)));
++	}
++
++	/**
++	 * Return the annotated initializer method names discovered during AOT processing.
++	 * @since 7.1
++	 */
++	public List<String> getAotInitMethodNames() {
++		return this.aotInitMethodNames;
++	}
++
+ 	/**
+ 	 * Resolve the inferred destroy method if necessary.
++	 * <p>An empty destroy method name explicitly disables inference.
+ 	 * @since 6.0
+ 	 */
+ 	public void resolveDestroyMethodIfNecessary() {
+-		setDestroyMethodNames(DisposableBeanAdapter
+-				.inferDestroyMethodsIfNecessary(getResolvableType().toClass(), this));
++		Class<?> beanClass = getResolvableType().toClass();
++		String[] destroyMethodNames;
++		if (!this.aotDestroyMethodNames.isEmpty()) {
++			// Include any methods discovered by earlier AOT processors when resolving the destroy method.
++			String[] mergedNames = mergeAotMethodNames(this.aotDestroyMethodNames, getDestroyMethodNames());
++			destroyMethodNames = DisposableBeanAdapter.inferAotDestroyMethodsIfNecessary(beanClass, this, mergedNames);
++			if (Arrays.equals(mergedNames, destroyMethodNames)) {
++				return;
++			}
++			this.aotDestroyMethodNames = List.of();
++		}
++		else {
++			destroyMethodNames = DisposableBeanAdapter.inferDestroyMethodsIfNecessary(beanClass, this);
++		}
++		if (!"".equals(getDestroyMethodName())) {
++			setDestroyMethodNames(destroyMethodNames);
++		}
+ 	}
+ 
+ 	/**
+@@ -632,6 +675,32 @@ public class RootBeanDefinition extends AbstractBeanDefinition {
+ 		}
+ 	}
+ 
++	/**
++	 * Set the annotated destroy methods discovered during AOT processing.
++	 * <p>Eligible methods are invoked before any remaining destroy callbacks.
++	 * @param methodNames the method names in invocation order
++	 * @since 7.1
++	 */
++	public void setAotDestroyMethodNames(String... methodNames) {
++		this.aotDestroyMethodNames = List.copyOf(new LinkedHashSet<>(List.of(methodNames)));
++	}
++
++	/**
++	 * Return the annotated destroy method names discovered during AOT processing.
++	 * @since 7.1
++	 */
++	public List<String> getAotDestroyMethodNames() {
++		return this.aotDestroyMethodNames;
++	}
++
++	// Reconstruct the annotated prefix of the AOT candidate list and deduplicate exact identifiers.
++	static String[] mergeAotMethodNames(List<String> annotatedNames, String @Nullable [] configuredNames) {
++		if (configuredNames == null || (configuredNames.length == 1 && "".equals(configuredNames[0]))) {
++			return annotatedNames.toArray(String[]::new);
++		}
++		return Stream.concat(annotatedNames.stream(), Arrays.stream(configuredNames)).distinct().toArray(String[]::new);
++	}
++
+ 
+ 	@Override
+ 	public RootBeanDefinition cloneBeanDefinition() {
+diff --git a/spring-beans/src/test/java/org/springframework/beans/factory/annotation/InitDestroyAnnotationBeanPostProcessorTests.java b/spring-beans/src/test/java/org/springframework/beans/factory/annotation/InitDestroyAnnotationBeanPostProcessorTests.java
+index f871c272c147353ce65699a4d6bb61428b5aff65..ab67b8f2523289169bd3501b053453751f9463a2 100644
+--- a/spring-beans/src/test/java/org/springframework/beans/factory/annotation/InitDestroyAnnotationBeanPostProcessorTests.java
++++ b/spring-beans/src/test/java/org/springframework/beans/factory/annotation/InitDestroyAnnotationBeanPostProcessorTests.java
+@@ -41,6 +41,8 @@ class InitDestroyAnnotationBeanPostProcessorTests {
+ 		RootBeanDefinition mergedBeanDefinition = getMergedBeanDefinition();
+ 		assertThat(mergedBeanDefinition.getInitMethodNames()).isNull();
+ 		assertThat(mergedBeanDefinition.getDestroyMethodNames()).isNull();
++		assertThat(mergedBeanDefinition.getAotInitMethodNames()).isEmpty();
++		assertThat(mergedBeanDefinition.getAotDestroyMethodNames()).isEmpty();
+ 	}
+ 
+ 	@Test
+@@ -48,30 +50,33 @@ class InitDestroyAnnotationBeanPostProcessorTests {
+ 		RootBeanDefinition beanDefinition = new RootBeanDefinition(InitDestroyBean.class);
+ 		processAheadOfTime(beanDefinition);
+ 		RootBeanDefinition mergedBeanDefinition = getMergedBeanDefinition();
+-		assertThat(mergedBeanDefinition.getInitMethodNames()).containsExactly("initMethod");
+-		assertThat(mergedBeanDefinition.getDestroyMethodNames()).containsExactly("destroyMethod");
++		assertThat(mergedBeanDefinition.getAotInitMethodNames()).containsExactly("initMethod");
++		assertThat(mergedBeanDefinition.getAotDestroyMethodNames()).containsExactly("destroyMethod");
+ 	}
+ 
+ 	@Test
+-	void processAheadOfTimeWhenHasInitDestroyAnnotationsAndCustomDefinedMethodNamesAddsMethodNames() {
++	void processAheadOfTimeKeepsAnnotatedAndConfiguredMethodsSeparate() {
+ 		RootBeanDefinition beanDefinition = new RootBeanDefinition(InitDestroyBean.class);
+ 		beanDefinition.setInitMethodName("customInitMethod");
+ 		beanDefinition.setDestroyMethodNames("customDestroyMethod");
+ 		processAheadOfTime(beanDefinition);
+ 		RootBeanDefinition mergedBeanDefinition = getMergedBeanDefinition();
+-		assertThat(mergedBeanDefinition.getInitMethodNames()).containsExactly("initMethod", "customInitMethod");
+-		assertThat(mergedBeanDefinition.getDestroyMethodNames()).containsExactly("destroyMethod", "customDestroyMethod");
++		assertThat(mergedBeanDefinition.getAotInitMethodNames()).containsExactly("initMethod");
++		assertThat(mergedBeanDefinition.getAotDestroyMethodNames()).containsExactly("destroyMethod");
++		assertThat(mergedBeanDefinition.getInitMethodNames()).containsExactly("customInitMethod");
++		assertThat(mergedBeanDefinition.getDestroyMethodNames()).containsExactly("customDestroyMethod");
+ 	}
+ 
+ 	@Test
+-	void processAheadOfTimeWhenHasInitDestroyAnnotationsAndOverlappingCustomDefinedMethodNamesFiltersDuplicates() {
++	void processAheadOfTimeTwiceAddsEachAnnotatedMethodOnce() {
+ 		RootBeanDefinition beanDefinition = new RootBeanDefinition(InitDestroyBean.class);
+-		beanDefinition.setInitMethodName("initMethod");
+-		beanDefinition.setDestroyMethodNames("destroyMethod");
+-		processAheadOfTime(beanDefinition);
++		RegisteredBean registeredBean = registerBean(beanDefinition);
++		InitDestroyAnnotationBeanPostProcessor processor = createAotBeanPostProcessor();
++		processor.processAheadOfTime(registeredBean);
++		processor.processAheadOfTime(registeredBean);
+ 		RootBeanDefinition mergedBeanDefinition = getMergedBeanDefinition();
+-		assertThat(mergedBeanDefinition.getInitMethodNames()).containsExactly("initMethod");
+-		assertThat(mergedBeanDefinition.getDestroyMethodNames()).containsExactly("destroyMethod");
++		assertThat(mergedBeanDefinition.getAotInitMethodNames()).containsExactly("initMethod");
++		assertThat(mergedBeanDefinition.getAotDestroyMethodNames()).containsExactly("destroyMethod");
+ 	}
+ 
+ 	@Test
+@@ -99,8 +104,8 @@ class InitDestroyAnnotationBeanPostProcessorTests {
+ 		RootBeanDefinition beanDefinition = new RootBeanDefinition(MultiInitDestroyBean.class);
+ 		processAheadOfTime(beanDefinition);
+ 		RootBeanDefinition mergedBeanDefinition = getMergedBeanDefinition();
+-		assertThat(mergedBeanDefinition.getInitMethodNames()).containsExactly("initMethod", "anotherInitMethod");
+-		assertThat(mergedBeanDefinition.getDestroyMethodNames()).containsExactly("anotherDestroyMethod", "destroyMethod");
++		assertThat(mergedBeanDefinition.getAotInitMethodNames()).containsExactly("initMethod", "anotherInitMethod");
++		assertThat(mergedBeanDefinition.getAotDestroyMethodNames()).containsExactly("anotherDestroyMethod", "destroyMethod");
+ 	}
+ 
+ 	@Test
+@@ -117,18 +122,16 @@ class InitDestroyAnnotationBeanPostProcessorTests {
+ 		processAheadOfTime(beanDefinition);
+ 		RootBeanDefinition mergedBeanDefinition = getMergedBeanDefinition();
+ 		assertSoftly(softly -> {
+-			softly.assertThat(mergedBeanDefinition.getInitMethodNames()).containsExactly(
++			softly.assertThat(mergedBeanDefinition.getAotInitMethodNames()).containsExactly(
+ 					CustomAnnotatedPrivateInitDestroyBean.class.getName() + ".privateInit", // fully-qualified private method
+-					CustomAnnotatedPrivateSameNameInitDestroyBean.class.getName() + ".privateInit", // fully-qualified private method
+-					"afterPropertiesSet",
+-					"customInit"
++					CustomAnnotatedPrivateSameNameInitDestroyBean.class.getName() + ".privateInit" // fully-qualified private method
+ 				);
+-			softly.assertThat(mergedBeanDefinition.getDestroyMethodNames()).containsExactly(
++			softly.assertThat(mergedBeanDefinition.getAotDestroyMethodNames()).containsExactly(
+ 					CustomAnnotatedPrivateSameNameInitDestroyBean.class.getName() + ".privateDestroy", // fully-qualified private method
+-					CustomAnnotatedPrivateInitDestroyBean.class.getName() + ".privateDestroy", // fully-qualified private method
+-					"destroy",
+-					"customDestroy"
++					CustomAnnotatedPrivateInitDestroyBean.class.getName() + ".privateDestroy" // fully-qualified private method
+ 				);
++			softly.assertThat(mergedBeanDefinition.getInitMethodNames()).containsExactly("afterPropertiesSet", "customInit");
++			softly.assertThat(mergedBeanDefinition.getDestroyMethodNames()).containsExactly("destroy", "customDestroy");
+ 		});
+ 	}
+ 
+diff --git a/spring-context/src/main/java/org/springframework/context/annotation/ConfigurationClassPostProcessor.java b/spring-context/src/main/java/org/springframework/context/annotation/ConfigurationClassPostProcessor.java
+index 2c1255be590b6974f0c86d58a30958dcdf81ed14..b39c01641b92ae11079f355b3202d040cb5813fe 100644
+--- a/spring-context/src/main/java/org/springframework/context/annotation/ConfigurationClassPostProcessor.java
++++ b/spring-context/src/main/java/org/springframework/context/annotation/ConfigurationClassPostProcessor.java
+@@ -905,14 +905,16 @@ public class ConfigurationClassPostProcessor implements BeanDefinitionRegistryPo
+ 								reflectionHints.registerConstructor(constructor, ExecutableMode.INVOKE);
+ 							}
+ 						}
+-						if (!ObjectUtils.isEmpty(rootBeanDefinition.getInitMethodNames())) {
+-							method.addCode(generateInitDestroyMethods(name, rootBeanDefinition,
+-									rootBeanDefinition.getInitMethodNames(), "setInitMethodNames", reflectionHints));
+-						}
+-						if (!ObjectUtils.isEmpty(rootBeanDefinition.getDestroyMethodNames())) {
+-							method.addCode(generateInitDestroyMethods(name, rootBeanDefinition,
+-									rootBeanDefinition.getDestroyMethodNames(), "setDestroyMethodNames", reflectionHints));
+-						}
++						method.addCode(generateInitDestroyMethods(name, rootBeanDefinition,
++								rootBeanDefinition.getInitMethodNames(), "setInitMethodNames", reflectionHints));
++						method.addCode(generateInitDestroyMethods(name, rootBeanDefinition,
++								rootBeanDefinition.getDestroyMethodNames(), "setDestroyMethodNames", reflectionHints));
++						method.addCode(generateInitDestroyMethods(name, rootBeanDefinition,
++								rootBeanDefinition.getAotInitMethodNames().toArray(String[]::new),
++								"setAotInitMethodNames", reflectionHints));
++						method.addCode(generateInitDestroyMethods(name, rootBeanDefinition,
++								rootBeanDefinition.getAotDestroyMethodNames().toArray(String[]::new),
++								"setAotDestroyMethodNames", reflectionHints));
+ 						checkUnsupportedFeatures(rootBeanDefinition);
+ 					}
+ 				}
+@@ -1013,10 +1015,13 @@ public class ConfigurationClassPostProcessor implements BeanDefinitionRegistryPo
+ 					ctor.getDeclaringClass().getPackageName().equals(className.packageName())));
+ 		}
+ 
+-		private CodeBlock generateInitDestroyMethods(String beanName, AbstractBeanDefinition beanDefinition,
+-				String[] methodNames, String method, ReflectionHints reflectionHints) {
++		private CodeBlock generateInitDestroyMethods(String beanName, RootBeanDefinition beanDefinition,
++				String @Nullable [] methodNames, String method, ReflectionHints reflectionHints) {
+ 
+ 			Builder code = CodeBlock.builder();
++			if (ObjectUtils.isEmpty(methodNames)) {
++				return code.build();
++			}
+ 			// For Publisher-based destroy methods
+ 			reflectionHints.registerType(TypeReference.of("org.reactivestreams.Publisher"));
+ 			Class<?> beanType = ClassUtils.getUserClass(beanDefinition.getResolvableType().toClass());
+@@ -1026,7 +1031,7 @@ public class ConfigurationClassPostProcessor implements BeanDefinitionRegistryPo
+ 					.collect(CodeBlock.joining(", "));
+ 
+ 			code.addStatement("$L.add($S, $L -> (($T)$L).$L($L))", CUSTOMIZER_MAP_VARIABLE, beanName, "bd",
+-					AbstractBeanDefinition.class, "bd", method, arguments);
++					RootBeanDefinition.class, "bd", method, arguments);
+ 			return code.build();
+ 		}
+ 
+diff --git a/spring-context/src/test/java/org/springframework/context/annotation/ConfigurationClassPostProcessorAotContributionTests.java b/spring-context/src/test/java/org/springframework/context/annotation/ConfigurationClassPostProcessorAotContributionTests.java
+index 7cbad07c04cebdecbaab6bebe943fc3a1371bb2b..8653ee9af265f8c66e2ae9dd5c57ab2c2d696c1e 100644
+--- a/spring-context/src/test/java/org/springframework/context/annotation/ConfigurationClassPostProcessorAotContributionTests.java
++++ b/spring-context/src/test/java/org/springframework/context/annotation/ConfigurationClassPostProcessorAotContributionTests.java
+@@ -15,6 +15,7 @@ import java.util.function.Predicate;
+ import javax.lang.model.element.Modifier;
+ 
+ import jakarta.annotation.PostConstruct;
++import jakarta.annotation.PreDestroy;
+ import org.assertj.core.api.InstanceOfAssertFactories;
+ import org.jspecify.annotations.Nullable;
+ import org.junit.jupiter.api.Nested;
+@@ -30,6 +31,7 @@ import org.springframework.aot.test.generate.TestGenerationContext;
+ import org.springframework.beans.BeansException;
+ import org.springframework.beans.factory.BeanRegistrar;
+ import org.springframework.beans.factory.BeanRegistry;
++import org.springframework.beans.factory.DisposableBean;
+ import org.springframework.beans.factory.InitializingBean;
+ import org.springframework.beans.factory.ListableBeanFactory;
+ import org.springframework.beans.factory.aot.BeanFactoryInitializationAotContribution;
+@@ -490,21 +492,24 @@ class ConfigurationClassPostProcessorAotContributionTests {
+ 		}
+ 
+ 		@Test
+-		void applyToWhenHasPostConstructAnnotationPostProcessed() {
++		void applyToWhenHasLifecycleAnnotationsInvokesThemBeforeInterfaceCallbacks() {
+ 			BeanFactoryInitializationAotContribution contribution = getContribution(CommonAnnotationBeanPostProcessor.class,
+ 					PostConstructConfiguration.class);
+ 			assertThat(contribution).isNotNull();
+ 			contribution.applyTo(generationContext, beanFactoryInitializationCode);
+ 			compile((initializer, compiled) -> {
+-				GenericApplicationContext freshContext = new GenericApplicationContext();
+-				initializer.accept(freshContext);
+-				freshContext.refresh();
+-				Init init = freshContext.getBean(Init.class);
+-				assertThat(init).isNotNull();
+-				assertThat(init.initialized).isTrue();
++				Init bean;
++				try (GenericApplicationContext freshContext = new GenericApplicationContext()) {
++					initializer.accept(freshContext);
++					freshContext.refresh();
++					bean = freshContext.getBean(Init.class);
++					assertThat(bean.callbacks).containsExactly("postConstruct", "afterPropertiesSet");
++				}
++				assertThat(bean.callbacks).containsExactly("postConstruct", "afterPropertiesSet", "preDestroy", "destroy");
+ 				assertThat(RuntimeHintsPredicates.reflection().onMethodInvocation(Init.class, "postConstruct"))
+ 						.accepts(generationContext.getRuntimeHints());
+-				freshContext.close();
++				assertThat(RuntimeHintsPredicates.reflection().onMethodInvocation(Init.class, "preDestroy"))
++						.accepts(generationContext.getRuntimeHints());
+ 			});
+ 		}
+ 
+@@ -678,13 +683,28 @@ class ConfigurationClassPostProcessorAotContributionTests {
+ 		static class Foo {
+ 		}
+ 
+-		static class Init {
++		static class Init implements InitializingBean, DisposableBean {
+ 
+-			boolean initialized = false;
++			final List<String> callbacks = new ArrayList<>();
+ 
+ 			@PostConstruct
+ 			void postConstruct() {
+-				initialized = true;
++				this.callbacks.add("postConstruct");
++			}
++
++			@Override
++			public void afterPropertiesSet() {
++				this.callbacks.add("afterPropertiesSet");
++			}
++
++			@PreDestroy
++			void preDestroy() {
++				this.callbacks.add("preDestroy");
++			}
++
++			@Override
++			public void destroy() {
++				this.callbacks.add("destroy");
+ 			}
+ 		}
+ 
+diff --git a/spring-context/src/test/java/org/springframework/context/annotation/InitDestroyMethodLifecycleTests.java b/spring-context/src/test/java/org/springframework/context/annotation/InitDestroyMethodLifecycleTests.java
+index c39b38eeca50ca3fb571163e6112637069299c24..d874febab4020059bba143b15a2ffd07724658ce 100644
+--- a/spring-context/src/test/java/org/springframework/context/annotation/InitDestroyMethodLifecycleTests.java
++++ b/spring-context/src/test/java/org/springframework/context/annotation/InitDestroyMethodLifecycleTests.java
+@@ -174,17 +174,17 @@ class InitDestroyMethodLifecycleTests {
+ 			CustomAnnotatedPrivateSameNameInitDestroyBean bean = aotApplicationContext.getBean("lifecycleTestBean", beanClass);
+ 
+ 			assertThat(bean.initMethods).as("init-methods").containsExactly(
+-					"afterPropertiesSet",
+ 					"@PostConstruct.privateCustomInit1",
+ 					"@PostConstruct.sameNameCustomInit1",
++					"afterPropertiesSet",
+ 					"customInit"
+ 				);
+ 
+ 			aotApplicationContext.close();
+ 			assertThat(bean.destroyMethods).as("destroy-methods").containsExactly(
+-					"destroy",
+ 					"@PreDestroy.sameNameCustomDestroy1",
+ 					"@PreDestroy.privateCustomDestroy1",
++					"destroy",
+ 					"customDestroy"
+ 				);
+ 		});
+@@ -209,17 +209,17 @@ class InitDestroyMethodLifecycleTests {
+ 			SubPackagePrivateInitDestroyBean bean = aotApplicationContext.getBean("lifecycleTestBean", beanClass);
+ 
+ 			assertThat(bean.initMethods).as("init-methods").containsExactly(
+-					"InitializingBean.afterPropertiesSet",
+ 					"PackagePrivateInitDestroyBean.postConstruct",
+ 					"SubPackagePrivateInitDestroyBean.postConstruct",
++					"InitializingBean.afterPropertiesSet",
+ 					"initMethod"
+ 				);
+ 
+ 			aotApplicationContext.close();
+ 			assertThat(bean.destroyMethods).as("destroy-methods").containsExactly(
+-					"DisposableBean.destroy",
+ 					"SubPackagePrivateInitDestroyBean.preDestroy",
+ 					"PackagePrivateInitDestroyBean.preDestroy",
++					"DisposableBean.destroy",
+ 					"destroyMethod"
+ 				);
+ 		});
+@@ -235,6 +235,124 @@ class InitDestroyMethodLifecycleTests {
+ 		assertThat(bean.destroyMethods).as("destroy-methods").containsExactly("destroy");
+ 	}
+ 
++	@Test
++	@CompileWithForkedClassLoader
++	void annotatedInterfaceCallbacksAreInvokedOnceDuringAotRuntime() {
++		GenericApplicationContext applicationContext = new GenericApplicationContext();
++		DefaultListableBeanFactory beanFactory = applicationContext.getDefaultListableBeanFactory();
++		AnnotationConfigUtils.registerAnnotationConfigProcessors(beanFactory);
++		RootBeanDefinition beanDefinition = new RootBeanDefinition(CustomAnnotatedInitDestroyWithShadowedMethodsBean.class);
++		beanDefinition.setInitMethodNames("afterPropertiesSet", "customInit");
++		beanDefinition.setDestroyMethodNames("destroy", "customDestroy");
++		beanFactory.registerBeanDefinition("lifecycleTestBean", beanDefinition);
++
++		testCompiledResult(applicationContext, (initializer, compiled) -> {
++			CustomAnnotatedInitDestroyWithShadowedMethodsBean bean;
++			try (GenericApplicationContext aotContext = createApplicationContext(initializer)) {
++				bean = aotContext.getBean(CustomAnnotatedInitDestroyWithShadowedMethodsBean.class);
++				assertThat(bean.initMethods).containsExactly("@PostConstruct.afterPropertiesSet", "customInit");
++			}
++			assertThat(bean.destroyMethods).containsExactly("@PreDestroy.destroy");
++		});
++	}
++
++	@Test
++	@CompileWithForkedClassLoader
++	void inheritedPreDestroyCallbacksRunOnceInAnnotationOrderDuringAotRuntime() {
++		GenericApplicationContext applicationContext = new GenericApplicationContext();
++		AnnotationConfigUtils.registerAnnotationConfigProcessors(applicationContext.getDefaultListableBeanFactory());
++		applicationContext.registerBean(AnnotatedDestroyFirstBean.class);
++		applicationContext.registerBean(AnnotatedDestroyLastBean.class);
++
++		testCompiledResult(applicationContext, (initializer, compiled) -> {
++			AnnotatedDestroyFirstBean first;
++			AnnotatedDestroyLastBean last;
++			try (GenericApplicationContext aotContext = createApplicationContext(initializer)) {
++				first = aotContext.getBean(AnnotatedDestroyFirstBean.class);
++				last = aotContext.getBean(AnnotatedDestroyLastBean.class);
++			}
++			assertThat(first.calls).containsExactly("destroy", "preDestroy");
++			assertThat(last.calls).containsExactly("preDestroy", "destroy");
++		});
++	}
++
++	@Test
++	@CompileWithForkedClassLoader
++	void annotatedCloseIsInvokedBeforeDestroyAndSuppressesRemainingConfiguredMethods() {
++		GenericApplicationContext applicationContext = new GenericApplicationContext();
++		DefaultListableBeanFactory beanFactory = applicationContext.getDefaultListableBeanFactory();
++		AnnotationConfigUtils.registerAnnotationConfigProcessors(beanFactory);
++		RootBeanDefinition beanDefinition = new RootBeanDefinition(AnnotatedCloseWithDestroyBean.class);
++		beanDefinition.setDestroyMethodNames("close", "customDestroy");
++		beanFactory.registerBeanDefinition("lifecycleTestBean", beanDefinition);
++
++		testCompiledResult(applicationContext, (initializer, compiled) -> {
++			AnnotatedCloseWithDestroyBean bean;
++			try (GenericApplicationContext aotContext = createApplicationContext(initializer)) {
++				bean = aotContext.getBean(AnnotatedCloseWithDestroyBean.class);
++			}
++			assertThat(bean.destroyMethods).containsExactly("close", "destroy");
++		});
++	}
++
++	@Test
++	@CompileWithForkedClassLoader
++	void privateAnnotatedMethodsRemainDistinctFromSameNamedCallbacksDuringAotRuntime() {
++		GenericApplicationContext applicationContext = new GenericApplicationContext();
++		DefaultListableBeanFactory beanFactory = applicationContext.getDefaultListableBeanFactory();
++		AnnotationConfigUtils.registerAnnotationConfigProcessors(beanFactory);
++		RootBeanDefinition beanDefinition = new RootBeanDefinition(SameNamedCallbacksBean.class);
++		beanDefinition.setDestroyMethodName("customDestroy");
++		beanFactory.registerBeanDefinition("lifecycleTestBean", beanDefinition);
++
++		testCompiledResult(applicationContext, (initializer, compiled) -> {
++			SameNamedCallbacksBean bean;
++			try (GenericApplicationContext aotContext = createApplicationContext(initializer)) {
++				bean = aotContext.getBean(SameNamedCallbacksBean.class);
++				assertThat(bean.initMethods).containsExactly("annotated afterPropertiesSet", "afterPropertiesSet");
++			}
++			assertThat(bean.destroyMethods).containsExactly("annotated customDestroy", "customDestroy");
++		});
++	}
++
++	@Test
++	@CompileWithForkedClassLoader
++	void interfaceCallbacksOnFactoryMethodResultRetainTheirOrderDuringAotRuntime() {
++		GenericApplicationContext applicationContext = new GenericApplicationContext();
++		AnnotationConfigUtils.registerAnnotationConfigProcessors(applicationContext.getDefaultListableBeanFactory());
++		applicationContext.registerBean(FactoryLifecycleConfiguration.class);
++
++		testCompiledResult(applicationContext, (initializer, compiled) -> {
++			PackagePrivateInitDestroyBean bean;
++			try (GenericApplicationContext aotContext = createApplicationContext(initializer)) {
++				bean = aotContext.getBean(PackagePrivateInitDestroyBean.class);
++				assertThat(bean.initMethods).containsExactly(
++						"PackagePrivateInitDestroyBean.postConstruct", "afterPropertiesSet", "initMethod");
++			}
++			assertThat(bean.destroyMethods).containsExactly(
++					"PackagePrivateInitDestroyBean.preDestroy", "destroy", "destroyMethod");
++		});
++	}
++
++	@Test
++	@CompileWithForkedClassLoader
++	void annotatedDestroyMethodRespectsDisabledInferenceDuringAotRuntime() {
++		GenericApplicationContext applicationContext = new GenericApplicationContext();
++		DefaultListableBeanFactory beanFactory = applicationContext.getDefaultListableBeanFactory();
++		AnnotationConfigUtils.registerAnnotationConfigProcessors(beanFactory);
++		RootBeanDefinition beanDefinition = new RootBeanDefinition(AnnotatedCloseableBean.class);
++		beanDefinition.setDestroyMethodName("");
++		beanFactory.registerBeanDefinition("lifecycleTestBean", beanDefinition);
++
++		testCompiledResult(applicationContext, (initializer, compiled) -> {
++			AnnotatedCloseableBean bean;
++			try (GenericApplicationContext aotContext = createApplicationContext(initializer)) {
++				bean = aotContext.getBean(AnnotatedCloseableBean.class);
++			}
++			assertThat(bean.destroyMethods).containsExactly("preDestroy");
++		});
++	}
++
+ 
+ 	private static DefaultListableBeanFactory createBeanFactoryAndRegisterBean(Class<?> beanClass,
+ 			String initMethodName, String destroyMethodName) {
+@@ -425,4 +543,133 @@ class InitDestroyMethodLifecycleTests {
+ 		}
+ 	}
+ 
++
++	@Configuration(proxyBeanMethods = false)
++	static class FactoryLifecycleConfiguration {
++
++		@Bean(initMethod = "initMethod", destroyMethod = "destroyMethod")
++		PackagePrivateInitDestroyBean lifecycleTestBean() {
++			return new FactoryLifecycleBean();
++		}
++	}
++
++
++	static class FactoryLifecycleBean extends PackagePrivateInitDestroyBean implements InitializingBean, DisposableBean {
++
++		@Override
++		public void afterPropertiesSet() {
++			this.initMethods.add("afterPropertiesSet");
++		}
++
++		@Override
++		public void destroy() {
++			this.destroyMethods.add("destroy");
++		}
++	}
++
++
++	static class PreDestroyBase {
++
++		final List<String> calls = new ArrayList<>();
++
++		@PreDestroy
++		void preDestroy() {
++			this.calls.add("preDestroy");
++		}
++	}
++
++
++	static class AnnotatedDestroyFirstBean extends PreDestroyBase implements DisposableBean {
++
++		@Override
++		@PreDestroy
++		public void destroy() {
++			this.calls.add("destroy");
++		}
++	}
++
++
++	static class DestroyBase implements DisposableBean {
++
++		final List<String> calls = new ArrayList<>();
++
++		@Override
++		@PreDestroy
++		public void destroy() {
++			this.calls.add("destroy");
++		}
++	}
++
++
++	static class AnnotatedDestroyLastBean extends DestroyBase {
++
++		@PreDestroy
++		void preDestroy() {
++			this.calls.add("preDestroy");
++		}
++	}
++
++
++
++	static class AnnotatedCloseableBean implements AutoCloseable {
++
++		final List<String> destroyMethods = new ArrayList<>();
++
++		@PreDestroy
++		void preDestroy() {
++			this.destroyMethods.add("preDestroy");
++		}
++
++		@Override
++		public void close() {
++			this.destroyMethods.add("close");
++		}
++	}
++
++
++	static class AnnotatedCloseWithDestroyBean extends CustomInitDestroyBean implements AutoCloseable, DisposableBean {
++
++		@PreDestroy
++		@Override
++		public void close() {
++			this.destroyMethods.add("close");
++		}
++
++		@Override
++		public void destroy() {
++			this.destroyMethods.add("destroy");
++		}
++	}
++
++
++	static class PrivateAnnotatedCallbacksBean {
++
++		final List<String> initMethods = new ArrayList<>();
++
++		final List<String> destroyMethods = new ArrayList<>();
++
++		@PostConstruct
++		private void afterPropertiesSet() {
++			this.initMethods.add("annotated afterPropertiesSet");
++		}
++
++		@PreDestroy
++		private void customDestroy() {
++			this.destroyMethods.add("annotated customDestroy");
++		}
++	}
++
++
++	static class SameNamedCallbacksBean extends PrivateAnnotatedCallbacksBean implements InitializingBean {
++
++		@Override
++		public void afterPropertiesSet() {
++			this.initMethods.add("afterPropertiesSet");
++		}
++
++		public void customDestroy() {
++			this.destroyMethods.add("customDestroy");
++		}
++	}
++
+ }

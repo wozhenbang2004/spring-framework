@@ -78,6 +78,8 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 
 	private final boolean invokeDisposableBean;
 
+	private final boolean invokeAotClose;
+
 	private final String @Nullable [] aotDestroyMethodNames;
 
 	private transient Method @Nullable [] aotDestroyMethods;
@@ -111,7 +113,12 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 
 		List<String> annotatedNames = beanDefinition.getAotDestroyMethodNames();
 		this.invokeDisposableBean = disposableBean && !annotatedNames.contains(DESTROY_METHOD_NAME);
-		this.aotDestroyMethodNames = (annotatedNames.isEmpty() ? null : annotatedNames.toArray(String[]::new));
+		this.invokeAotClose = (bean instanceof AutoCloseable && !annotatedNames.isEmpty() &&
+				CLOSE_METHOD_NAME.equals(annotatedNames.get(0)) &&
+				!beanDefinition.hasAnyExternallyManagedDestroyMethod(CLOSE_METHOD_NAME));
+		this.aotDestroyMethodNames = (annotatedNames.isEmpty() || this.invokeAotClose ? null :
+				annotatedNames.stream().filter(name -> !beanDefinition.isExternallyManagedDestroyMethod(name))
+						.toArray(String[]::new));
 		if (this.aotDestroyMethodNames != null) {
 			this.aotDestroyMethods = determineDestroyMethods(this.aotDestroyMethodNames, beanDefinition);
 		}
@@ -147,6 +154,7 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 		this.beanName = bean.getClass().getName();
 		this.nonPublicAccessAllowed = true;
 		this.invokeDisposableBean = (this.bean instanceof DisposableBean);
+		this.invokeAotClose = false;
 		this.aotDestroyMethodNames = null;
 		this.beanPostProcessors = filterPostProcessors(postProcessors, bean);
 	}
@@ -155,7 +163,7 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 	 * Create a new DisposableBeanAdapter for the given bean.
 	 */
 	private DisposableBeanAdapter(Object bean, String beanName, boolean nonPublicAccessAllowed,
-			boolean invokeDisposableBean, boolean invokeAutoCloseable,
+			boolean invokeDisposableBean, boolean invokeAutoCloseable, boolean invokeAotClose,
 			String @Nullable [] aotDestroyMethodNames, String @Nullable [] destroyMethodNames,
 			@Nullable List<DestructionAwareBeanPostProcessor> postProcessors) {
 
@@ -164,6 +172,7 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 		this.nonPublicAccessAllowed = nonPublicAccessAllowed;
 		this.invokeDisposableBean = invokeDisposableBean;
 		this.invokeAutoCloseable = invokeAutoCloseable;
+		this.invokeAotClose = invokeAotClose;
 		this.aotDestroyMethodNames = aotDestroyMethodNames;
 		this.destroyMethodNames = destroyMethodNames;
 		this.beanPostProcessors = postProcessors;
@@ -183,7 +192,12 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 			}
 		}
 
-		invokeDestroyMethods(this.aotDestroyMethods, this.aotDestroyMethodNames);
+		if (this.invokeAotClose) {
+			invokeClose();
+		}
+		else {
+			invokeDestroyMethods(this.aotDestroyMethods, this.aotDestroyMethodNames);
+		}
 
 		if (this.invokeDisposableBean) {
 			if (logger.isTraceEnabled()) {
@@ -394,7 +408,7 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 		}
 		return new DisposableBeanAdapter(
 				this.bean, this.beanName, this.nonPublicAccessAllowed, this.invokeDisposableBean,
-				this.invokeAutoCloseable, this.aotDestroyMethodNames, this.destroyMethodNames,
+				this.invokeAutoCloseable, this.invokeAotClose, this.aotDestroyMethodNames, this.destroyMethodNames,
 				serializablePostProcessors);
 	}
 
