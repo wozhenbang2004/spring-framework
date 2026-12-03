@@ -1,0 +1,77 @@
+name: Verify Spring 30755 R3
+on:
+  push:
+    branches: ['verify/spring-30755-r3-20261203']
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [stock, r2, candidate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: verification
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 'd9639af4fc0205d93552ef214e306465962d065a'
+          path: spring
+          fetch-depth: 2
+      - uses: actions/setup-java@v5
+        with:
+          distribution: liberica
+          java-version: '25'
+      - name: Verify exact candidate or baseline
+        working-directory: spring
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          path=spring-context/src/test/java/org/springframework/context/annotation/InitDestroyMethodLifecycleTests.java
+          git rev-parse HEAD
+          if [[ "$VARIANT" == candidate ]]; then
+            ./gradlew --no-daemon :spring-beans:check :spring-context:check
+          else
+            cp "$path" "$RUNNER_TEMP/FinalTest.java"
+            git checkout --detach HEAD^
+            if [[ "$VARIANT" == r2 ]]; then
+              git apply ../verification/fork-verification/r2.patch
+              method=inheritedPreDestroyCallbacksRunOnceInAnnotationOrderDuringAotRuntime
+            else
+              method=jakartaAnnotationsWithCustomSameMethodNamesWithAotProcessingAndAotRuntime
+            fi
+            cp "$RUNNER_TEMP/FinalTest.java" "$path"
+            git rev-parse HEAD
+            set +e
+            ./gradlew --no-daemon :spring-context:test --tests "*InitDestroyMethodLifecycleTests.$method"
+            code=$?
+            set -e
+            test "$code" -ne 0
+            python3 - "$method" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          method = sys.argv[1]
+          failures = [f for xml in Path("spring-context/build/test-results/test").glob("TEST-*.xml")
+                      for case in ET.parse(xml).getroot().iter("testcase")
+                      if case.attrib["name"].startswith(method)
+                      for f in case.findall("failure")
+                      if "Assertion" in f.attrib.get("type", "")]
+          assert len(failures) == 1, "The expected callback assertion did not fail"
+          print(failures[0].attrib["message"])
+          PY
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: spring-30755-${{ matrix.variant }}-reports
+          path: |
+            spring/spring-beans/build/test-results/test
+            spring/spring-beans/build/reports/checkstyle
+            spring/spring-context/build/test-results/test
+            spring/spring-context/build/reports/checkstyle
