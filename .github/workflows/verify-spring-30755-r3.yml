@@ -75,3 +75,39 @@ jobs:
             spring/spring-beans/build/reports/checkstyle
             spring/spring-context/build/test-results/test
             spring/spring-context/build/reports/checkstyle
+
+  native-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: verification
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+        with:
+          ref: 'd9639af4fc0205d93552ef214e306465962d065a'
+          path: spring
+      - uses: graalvm/setup-graalvm@aa9f8f0403ea5923f3136e7d965d41f98c28ac37
+        with:
+          java-version: '25'
+          distribution: graalvm-community
+          github-token: ${{ github.token }}
+      - name: Compare JVM and native lifecycle callbacks
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf verification/fork-verification/fixture-r3.tar.gz
+          fixture="$PWD/fixture-r3"
+          out="$PWD/native-evidence"
+          mkdir -p "$out"
+          cd spring
+          git rev-parse HEAD
+          ./gradlew --no-daemon -I "$fixture/native-classpath.init.gradle"             "-PlifecycleFixtureClasspathOutput=$out/dependencies.txt"             :spring-context:writeLifecycleFixtureClasspath :spring-core:jar :spring-aop:jar             :spring-beans:jar :spring-expression:jar :spring-context:jar
+          bash "$fixture/run-jvm.sh" "$PWD" "$out" "$JAVA_HOME" "$out/dependencies.txt"
+          bash "$fixture/run-native.sh" "$out" "$JAVA_HOME"
+          python3 "$fixture/check-r3.py" "$out"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: spring-30755-native-evidence
+          path: native-evidence/*.log
