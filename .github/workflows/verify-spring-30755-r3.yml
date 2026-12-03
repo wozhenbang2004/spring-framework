@@ -66,7 +66,7 @@ jobs:
           print(failures[0].attrib["message"])
           PY
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: spring-30755-${{ matrix.variant }}-reports
@@ -79,11 +79,11 @@ jobs:
   native-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
           path: verification
-      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: 'd9639af4fc0205d93552ef214e306465962d065a'
           path: spring
@@ -106,7 +106,7 @@ jobs:
           bash "$fixture/run-jvm.sh" "$PWD" "$out" "$JAVA_HOME" "$out/dependencies.txt"
           bash "$fixture/run-native.sh" "$out" "$JAVA_HOME"
           python3 "$fixture/check-r3.py" "$out"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: spring-30755-native-evidence
