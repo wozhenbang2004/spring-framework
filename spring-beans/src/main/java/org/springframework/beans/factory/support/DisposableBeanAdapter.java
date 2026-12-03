@@ -82,6 +82,8 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 
 	private final String @Nullable [] aotDestroyMethodNames;
 
+	private transient @Nullable Method @Nullable [] aotDestroyMethods;
+
 	private boolean invokeAutoCloseable;
 
 	private String @Nullable [] destroyMethodNames;
@@ -118,6 +120,16 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 				annotatedNames.stream().skip(this.invokeAotClose ? 1 : 0)
 						.filter(name -> !beanDefinition.isExternallyManagedDestroyMethod(name))
 						.toArray(String[]::new));
+		if (this.aotDestroyMethodNames != null) {
+			this.aotDestroyMethods = new Method[this.aotDestroyMethodNames.length];
+			for (int i = 0; i < this.aotDestroyMethodNames.length; i++) {
+				String methodName = this.aotDestroyMethodNames[i];
+				if (!isDisposableBeanMethod(methodName)) {
+					this.aotDestroyMethods[i] = resolveDestroyMethod(methodName, beanDefinition);
+				}
+			}
+		}
+
 		String[] destroyMethodNames = (annotatedNames.isEmpty() ?
 				inferDestroyMethodsIfNecessary(bean.getClass(), beanDefinition) :
 				RootBeanDefinition.mergeAotMethodNames(annotatedNames, beanDefinition.getDestroyMethodNames()));
@@ -203,23 +215,37 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 
 	private void invokeAotDestroyMethods() {
 		if (this.aotDestroyMethodNames != null) {
-			for (String methodName : this.aotDestroyMethodNames) {
-				if (DESTROY_METHOD_NAME.equals(methodName) && this.bean instanceof DisposableBean) {
-					invokeDisposableBean();
+			for (int i = 0; i < this.aotDestroyMethodNames.length; i++) {
+				String methodName = this.aotDestroyMethodNames[i];
+				if (isDisposableBeanMethod(methodName)) {
+					if (!invokeDisposableBean()) {
+						break;
+					}
+				}
+				else if (this.aotDestroyMethods == null) {
+					invokeCustomDestroyMethodIfPresent(methodName);
 				}
 				else {
-					invokeCustomDestroyMethodIfPresent(methodName);
+					Method method = this.aotDestroyMethods[i];
+					if (method != null) {
+						invokeCustomDestroyMethod(method);
+					}
 				}
 			}
 		}
 	}
 
-	private void invokeDisposableBean() {
+	private boolean isDisposableBeanMethod(String methodName) {
+		return (DESTROY_METHOD_NAME.equals(methodName) && this.bean instanceof DisposableBean);
+	}
+
+	private boolean invokeDisposableBean() {
 		if (logger.isTraceEnabled()) {
 			logger.trace("Invoking destroy() on bean with name '" + this.beanName + "'");
 		}
 		try {
 			((DisposableBean) this.bean).destroy();
+			return true;
 		}
 		catch (Throwable ex) {
 			if (logger.isWarnEnabled()) {
@@ -232,6 +258,7 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 					logger.warn(msg + ": " + ex);
 				}
 			}
+			return false;
 		}
 	}
 
@@ -261,27 +288,34 @@ class DisposableBeanAdapter implements DisposableBean, Runnable, Serializable {
 	private Method[] determineDestroyMethods(String[] methodNames, RootBeanDefinition beanDefinition) {
 		List<Method> methods = new ArrayList<>(methodNames.length);
 		for (String methodName : methodNames) {
-			Method method = determineDestroyMethod(methodName);
-			if (method == null) {
-				if (beanDefinition.isEnforceDestroyMethod()) {
-					throw new BeanDefinitionValidationException("Could not find a destroy method named '" +
-							methodName + "' on bean with name '" + this.beanName + "'");
-				}
-			}
-			else {
-				Class<?>[] parameterTypes = method.getParameterTypes();
-				if (parameterTypes.length > 1) {
-					throw new BeanDefinitionValidationException("Method '" + methodName + "' of bean '" +
-							this.beanName + "' has more than one parameter - not supported as destroy method");
-				}
-				if (parameterTypes.length == 1 && boolean.class != parameterTypes[0]) {
-					throw new BeanDefinitionValidationException("Method '" + methodName + "' of bean '" +
-							this.beanName + "' has a non-boolean parameter - not supported as destroy method");
-				}
-				methods.add(ClassUtils.getPubliclyAccessibleMethodIfPossible(method, this.bean.getClass()));
+			Method method = resolveDestroyMethod(methodName, beanDefinition);
+			if (method != null) {
+				methods.add(method);
 			}
 		}
 		return methods.toArray(Method[]::new);
+	}
+
+	private @Nullable Method resolveDestroyMethod(String methodName, RootBeanDefinition beanDefinition) {
+		Method method = determineDestroyMethod(methodName);
+		if (method == null) {
+			if (beanDefinition.isEnforceDestroyMethod()) {
+				throw new BeanDefinitionValidationException("Could not find a destroy method named '" +
+						methodName + "' on bean with name '" + this.beanName + "'");
+			}
+			return null;
+		}
+
+		Class<?>[] parameterTypes = method.getParameterTypes();
+		if (parameterTypes.length > 1) {
+			throw new BeanDefinitionValidationException("Method '" + methodName + "' of bean '" +
+					this.beanName + "' has more than one parameter - not supported as destroy method");
+		}
+		if (parameterTypes.length == 1 && boolean.class != parameterTypes[0]) {
+			throw new BeanDefinitionValidationException("Method '" + methodName + "' of bean '" +
+					this.beanName + "' has a non-boolean parameter - not supported as destroy method");
+		}
+		return ClassUtils.getPubliclyAccessibleMethodIfPossible(method, this.bean.getClass());
 	}
 
 	private void invokeDestroyMethods(Method @Nullable [] methods, String @Nullable [] methodNames) {
